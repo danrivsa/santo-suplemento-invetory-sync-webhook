@@ -96,21 +96,8 @@ def _handle_stock_update(raw_body: bytes, config: Settings) -> tuple[int, dict]:
         quantity=target,
         config=config,
     )
-    _log_wink_rejections(payload.sku, result)
 
     return 200, {"status": "ok", "result": result}
-
-
-def _log_wink_rejections(sku: str, result: dict) -> None:
-    """Warn about adjustments Wink accepted but did not apply.
-
-    ``adjust-stock-by-sku`` answers 200 even when an item failed, per result.
-    Retrying would not fix a rejection such as ``sku_not_found`` or
-    ``product_has_variants``, so the delivery still returns 200 to Holded.
-    """
-    for row in result.get("results") or []:
-        if isinstance(row, dict) and row.get("status") in {"failed", "partial"}:
-            logger.warning("Wink did not fully apply stock for sku=%s: %s", sku, row)
 
 
 def _handle_product_update(raw_body: bytes, config: Settings) -> tuple[int, dict]:
@@ -191,7 +178,7 @@ def _handle_sale_order(raw_body: bytes, config: Settings) -> tuple[int, dict]:
 
         try:
             target = get_available_stock(product_id=line.product_id, config=config)
-            result = adjust_stock(sku=line.sku, quantity=target, config=config)
+            adjust_stock(sku=line.sku, quantity=target, config=config)
         except Exception:
             logger.exception(
                 "Failed to sync availability for sale order line sku=%s product_id=%s",
@@ -201,7 +188,6 @@ def _handle_sale_order(raw_body: bytes, config: Settings) -> tuple[int, dict]:
             failed += 1
             results.append({"sku": line.sku, "status": "error"})
         else:
-            _log_wink_rejections(line.sku, result)
             results.append({"sku": line.sku, "status": "ok"})
 
     if failed:
@@ -252,7 +238,7 @@ def _handle_sale_order_delete(raw_body: bytes, config: Settings) -> tuple[int, d
         sku = line["sku"]
         try:
             target = get_available_stock(product_id=product_id, config=config)
-            result = adjust_stock(sku=sku, quantity=target, config=config)
+            adjust_stock(sku=sku, quantity=target, config=config)
         except Exception:
             logger.exception(
                 "Failed to sync availability for sale order delete line sku=%s product_id=%s",
@@ -262,7 +248,6 @@ def _handle_sale_order_delete(raw_body: bytes, config: Settings) -> tuple[int, d
             failed += 1
             results.append({"sku": sku, "status": "error"})
         else:
-            _log_wink_rejections(sku, result)
             results.append({"sku": sku, "status": "ok"})
 
     if failed:

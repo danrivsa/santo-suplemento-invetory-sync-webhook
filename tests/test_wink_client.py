@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from src.config import Settings
-from src.wink_client import adjust_price, adjust_stock
+from src.wink_client import WinkStockUpdateError, adjust_price, adjust_stock
 
 
 @pytest.fixture()
@@ -19,7 +19,7 @@ def config() -> Settings:
     )
 
 
-def _mock_httpx(mocker, response_json=None, status_code=200, raise_for_status=None):
+def _mock_response(mocker, response_json=None, status_code=200, raise_for_status=None):
     mock_response = mocker.Mock()
     mock_response.status_code = status_code
     mock_response.json.return_value = response_json or {"summary": {}, "results": []}
@@ -27,8 +27,22 @@ def _mock_httpx(mocker, response_json=None, status_code=200, raise_for_status=No
         mock_response.raise_for_status.side_effect = raise_for_status
     else:
         mock_response.raise_for_status = mocker.Mock()
+    return mock_response
+
+
+def _mock_httpx(mocker, response_json=None, status_code=200, raise_for_status=None):
+    mock_response = _mock_response(mocker, response_json, status_code, raise_for_status)
 
     mock_instance = mocker.Mock(post=mocker.Mock(return_value=mock_response))
+    mock_cls = mocker.patch("src.wink_client.httpx.Client")
+    mock_cls.return_value.__enter__ = mocker.Mock(return_value=mock_instance)
+    mock_cls.return_value.__exit__ = mocker.Mock(return_value=False)
+    return mock_instance
+
+
+def _mock_httpx_sequence(mocker, responses):
+    mock_responses = [_mock_response(mocker, **response) for response in responses]
+    mock_instance = mocker.Mock(post=mocker.Mock(side_effect=mock_responses))
     mock_cls = mocker.patch("src.wink_client.httpx.Client")
     mock_cls.return_value.__enter__ = mocker.Mock(return_value=mock_instance)
     mock_cls.return_value.__exit__ = mocker.Mock(return_value=False)
@@ -98,6 +112,63 @@ def test_http_error_raises(mocker, config):
 
     with pytest.raises(httpx.HTTPStatusError):
         adjust_stock("ABC-123", 10, config)
+
+
+FAILED_RESULT = {
+    "summary": {"adjustmentsUpdated": 0, "adjustmentsFailed": 1},
+    "results": [{"sku": "ABC-123", "status": "failed", "reasons": {"negative_result": 1}}],
+}
+OK_RESULT = {"summary": {"adjustmentsUpdated": 1}, "results": [{"sku": "ABC-123", "status": "updated"}]}
+
+
+def test_failed_status_is_retried_until_success(mocker, config):
+    sleep = mocker.patch("src.wink_client.time.sleep")
+    instance = _mock_httpx_sequence(
+        mocker,
+        [{"response_json": FAILED_RESULT}, {"response_json": FAILED_RESULT}, {"response_json": OK_RESULT}],
+    )
+
+    result = adjust_stock("ABC-123", 105.0, config)
+
+    assert result == OK_RESULT
+    assert instance.post.call_count == 3
+    assert sleep.call_count == 2
+
+
+def test_partial_status_is_retried(mocker, config):
+    sleep = mocker.patch("src.wink_client.time.sleep")
+    partial = {
+        "summary": {"adjustmentsUpdated": 0, "adjustmentsFailed": 1},
+        "results": [{"sku": "ABC-123", "status": "partial", "reasons": {"sku_not_found": 1}}],
+    }
+    instance = _mock_httpx_sequence(mocker, [{"response_json": partial}, {"response_json": OK_RESULT}])
+
+    result = adjust_stock("ABC-123", 105.0, config)
+
+    assert result == OK_RESULT
+    assert instance.post.call_count == 2
+    assert sleep.call_count == 1
+
+
+def test_failed_status_raises_after_three_retries(mocker, config):
+    sleep = mocker.patch("src.wink_client.time.sleep")
+    instance = _mock_httpx_sequence(mocker, [{"response_json": FAILED_RESULT}] * 4)
+
+    with pytest.raises(WinkStockUpdateError):
+        adjust_stock("ABC-123", 105.0, config)
+
+    assert instance.post.call_count == 4
+    assert sleep.call_count == 3
+
+
+def test_successful_status_is_not_retried(mocker, config):
+    sleep = mocker.patch("src.wink_client.time.sleep")
+    instance = _mock_httpx(mocker, response_json=OK_RESULT)
+
+    adjust_stock("ABC-123", 105.0, config)
+
+    instance.post.assert_called_once()
+    sleep.assert_not_called()
 
 
 def test_update_price(mocker, config):

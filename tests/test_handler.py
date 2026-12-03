@@ -6,6 +6,7 @@ import hmac
 import json
 
 from src.handler import lambda_handler
+from src.wink_client import WinkStockUpdateError
 
 
 def _sign(body: bytes, secret: str) -> str:
@@ -229,22 +230,19 @@ def test_wink_client_error_returns_500(monkeypatch, mocker):
     assert "Internal server error" in body["error"]
 
 
-def test_wink_partial_failure_still_returns_200(monkeypatch, mocker):
-    """Wink answers 200 with per-item failures; a retry would not fix them."""
+def test_wink_stock_still_failing_after_retries_returns_500(monkeypatch, mocker):
+    """When Wink keeps reporting the item as failed, Holded must retry the delivery."""
     _patch_settings(monkeypatch)
     _patch_availability(mocker)
     mocker.patch(
         "src.handler.adjust_stock",
-        return_value={
-            "summary": {"adjustmentsUpdated": 0, "adjustmentsFailed": 1},
-            "results": [{"sku": "ABC-123", "status": "failed", "reasons": {"sku_not_found": 1}}],
-        },
+        side_effect=WinkStockUpdateError("Wink did not apply stock after 4 attempts"),
     )
 
     resp = lambda_handler(_make_event(VALID_PAYLOAD), None)
 
-    assert resp["statusCode"] == 200
-    assert json.loads(resp["body"])["status"] == "ok"
+    assert resp["statusCode"] == 500
+    assert "Internal server error" in json.loads(resp["body"])["error"]
 
 
 def test_repeated_webhook_id_is_synced_again(monkeypatch, mocker):

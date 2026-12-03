@@ -16,7 +16,7 @@ flowchart LR
 
     subgraph Lambda["AWS Lambda (holded-stock-webhook)"]
         direction TB
-        Handler["<b>handler.py</b><br/>lambda_handler()<br/>─────────<br/>_extract_body()<br/>_extract_header()<br/>_extract_price_targets()<br/>_handle_stock_update()<br/>_handle_product_update()<br/>_handle_sale_order()<br/>_log_wink_rejections()<br/>_response()"]
+        Handler["<b>handler.py</b><br/>lambda_handler()<br/>─────────<br/>_extract_body()<br/>_extract_header()<br/>_extract_price_targets()<br/>_handle_stock_update()<br/>_handle_product_update()<br/>_handle_sale_order()<br/>_response()"]
 
         Sig["<b>signature.py</b><br/>verify_signature()"]
         Models["<b>models.py</b><br/>HoldedStockPayload<br/>HoldedStockAvailability<br/>HoldedProductPayload<br/>HoldedProductVariant<br/>HoldedSaleOrderPayload<br/>HoldedSaleOrderLine<br/>WinkAdjustItem / StockRequest<br/>WinkSyncPriceRequest"]
@@ -94,10 +94,12 @@ sequenceDiagram
                     HD-->>L: available as float
                     L->>W: adjust_stock(sku, available, config)
                     Note over W: rounds to the nearest unit, clamps at 0<br/>and always sends operation "replace"
-                    W->>A: POST /product-inventory/adjust-stock-by-sku
-                    A-->>W: 200 with summary and results
-                    W-->>L: result dict
-                    L-->>H: 200 with status ok
+                    loop up to 4 attempts while item status is failed/partial
+                        W->>A: POST /product-inventory/adjust-stock-by-sku
+                        A-->>W: 200 with summary and results
+                    end
+                    W-->>L: result dict, or raises after the last attempt
+                    L-->>H: 200 with status ok, or 500 so Holded retries
                 end
             end
         else product.update
@@ -322,9 +324,12 @@ reports:
 - **Holded availability failure** (401/404/timeout, bad payload) returns `500`
   so Holded retries the delivery instead of leaving Wink out of sync.
 - Wink answers `200` even when an individual adjustment failed
-  (`sku_not_found`, `product_has_variants`, `negative_result`, …). Those rows
-  are logged as warnings and the delivery still returns `200`: a retry would
-  not fix them, and Holded would otherwise retry forever.
+  (`failed` / `partial`, e.g. `negative_result`). Those attempts are retried
+  **3 more times** (4 attempts in total) with a 1 s pause between them; since
+  `replace` is idempotent, re-sending the same value is safe. If the last
+  attempt still reports a failure, `adjust_stock` raises
+  `WinkStockUpdateError` and the delivery answers `500` so Holded retries it
+  instead of silently leaving Wink out of sync.
 
 ### Price sync rules
 
@@ -340,7 +345,7 @@ reports:
 | `200` | Stock set, prices synced, sale order lines synced, or skipped (`no_price_targets`, `no_lines`, `ignored`) |
 | `400` | `stock.update` payload has an empty `sku` |
 | `401` | Signature header missing or HMAC mismatch |
-| `500` | Unhandled error, failed Holded availability lookup, at least one SKU failed during `product.update`, or at least one line failed during a sale order event |
+| `500` | Unhandled error, failed Holded availability lookup, Wink stock adjustment still `failed`/`partial` after retries, at least one SKU failed during `product.update`, or at least one line failed during a sale order event |
 
 ## Deploying
 
